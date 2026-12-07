@@ -1,8 +1,5 @@
-"""LAN chat server with vote-to-join.
-
-Run:  python server.py            (listens on 0.0.0.0:5050)
-      python server.py --port 6000
-"""
+# vote-to-join chat server
+# run: python server.py   (port 5050, use --port to change it)
 
 import argparse
 import math
@@ -15,15 +12,15 @@ from protocol import COOLDOWN, MAX_LINE, PORT, VOTE_TIMEOUT, LineReader, LineToo
 
 
 class Conn:
-    """One connected client. state goes new -> pending -> member, or ends in closed."""
+    # one per connected client. state: new -> pending -> member, or closed
 
     def __init__(self, sock, addr):
         self.sock = sock
         self.addr = addr
         self.name = None
         self.state = "new"
-        # RP: the timer thread and this client's own thread can both send to
-        # the same socket, so sends go through this lock or lines get mixed up
+        # RP: timer thread + this client's thread can both send to this socket,
+        # without the lock two messages can get mashed together
         self.send_lock = threading.Lock()
 
     def send(self, msg):
@@ -31,12 +28,12 @@ class Conn:
             try:
                 send_msg(self.sock, msg)
             except OSError:
-                pass  # the reader thread will notice the dead socket and clean up
+                pass  # dead socket, the reader thread cleans it up
 
     def close(self):
         with self.send_lock:
             try:
-                self.sock.shutdown(socket.SHUT_RDWR)  # wakes up the blocked recv()
+                self.sock.shutdown(socket.SHUT_RDWR)  # unblocks the recv() in handle_client
             except OSError:
                 pass
             self.sock.close()
@@ -59,7 +56,7 @@ class Vote:
 
 
 def required_votes(n):
-    # RB: 2/3 rounded up. n=1 -> 1, n=2 -> 2, n=3 -> 2, n=4 -> 3
+    # RB: 2/3 rounded up. 1->1, 2->2, 3->2, 4->3 (same table as the report)
     return math.ceil(2 * n / 3)
 
 
@@ -71,33 +68,30 @@ class ChatServer:
         self.cooldown = cooldown
         self.log = log
 
-        # RP: everything below is shared between threads, only touch it while
-        # holding self.lock
+        # RP: all of this is shared between threads. grab self.lock before touching it
         self.lock = threading.Lock()
         self.members = {}      # lowercase name -> Conn
-        self.queue = deque()   # JoinRequest objects waiting for their turn
-        self.vote = None       # the one open Vote, or None
-        self.cooldowns = {}    # lowercase name -> time the cooldown ends
+        self.queue = deque()   # JoinRequests waiting
+        self.vote = None       # only one vote open at a time
+        self.cooldowns = {}    # lowercase name -> when they can ask again
         self.next_id = 1
 
         self.listener = None
         self.running = False
 
-    # ---------- networking ----------
-
     def start(self):
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # so we can restart right away without "address already in use"
+        # lets us restart right away without "address already in use"
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((self.host, self.port))
-        self.port = self.listener.getsockname()[1]  # matters when port=0 in the tests
+        self.port = self.listener.getsockname()[1]  # tests use port 0 so we need the real one
         self.listener.listen()
         self.running = True
         self.log(f"server listening on {self.host}:{self.port}")
 
     def serve_forever(self):
-        # RP: accept() wakes up every second so Ctrl+C works on Windows too.
-        # without the timeout Windows ignores Ctrl+C until someone connects
+        # RP: timeout so Ctrl+C works on windows. without it accept() blocks
+        # and ctrl+c does nothing until someone connects
         self.listener.settimeout(1.0)
         while self.running:
             try:
@@ -105,8 +99,8 @@ class ChatServer:
             except socket.timeout:
                 continue
             except OSError:
-                break  # listener was closed by stop()
-            sock.settimeout(None)  # client sockets should block normally
+                break  # stop() closed the listener
+            sock.settimeout(None)  # don't want the 1 s timeout on client sockets
             conn = Conn(sock, addr)
             self.log(f"connection from {addr[0]}:{addr[1]}")
             threading.Thread(target=self.handle_client, args=(conn,), daemon=True).start()
@@ -125,8 +119,8 @@ class ChatServer:
             c.close()
 
     def handle_client(self, conn):
-        """RP: one of these threads runs per client. It reads lines and hands
-        them to dispatch(). Sending happens after the lock is released (see flush)."""
+        # RP: one thread per client. reads messages, dispatch() decides what to send,
+        # then we send after letting go of the lock
         reader = LineReader(conn.sock)
         try:
             for msg in reader.messages():
@@ -136,32 +130,30 @@ class ChatServer:
                 if conn.state == "closed":
                     break
         except LineTooLong:
-            # CP: no error message here on purpose, we just drop them
+            # CP: no error msg, just drop them
             self.log(f"{conn.addr[0]}:{conn.addr[1]} sent a line over {MAX_LINE} bytes, dropping")
-        # CP: getting here means the client left, crashed, or we closed it.
-        # treat all of those like a LEAVE so the room stays consistent
-        # TODO(CP): a frozen laptop that never closes the socket stays "in" until
-        # TCP gives up. a PING every ~15 s would catch that faster
+        # CP: they left, crashed or we closed them. handle it like a LEAVE
+        # TODO(CP): a laptop that freezes without closing the socket stays in the
+        # room until tcp times out. maybe add a PING every ~15 s
         with self.lock:
             out = self.remove(conn, "disconnected")
         self.flush(out)
         conn.close()
 
     def flush(self, out):
-        """RP: out is a list of (conn, message) pairs. A message of None means
-        close that connection. We build the list while holding the lock and
-        send after, so one slow client can't freeze the whole server."""
+        # RP: out = list of (conn, msg). msg None means close that conn.
+        # sending outside the lock so one slow client doesn't freeze everyone
         for conn, msg in out:
             if msg is None:
                 conn.close()
             else:
                 conn.send(msg)
 
-    # ---------- message handling (all of these run with self.lock held) ----------
+    # everything below runs with self.lock already held
 
     def dispatch(self, conn, msg):
-        # RP: every incoming message goes through here. IC, if the client
-        # ever gets a new message type, it needs a branch here too
+        # RP: every message comes through here
+        # IC if you add a new message type on the client side it needs a case here too
         if msg is None or not isinstance(msg.get("type"), str):
             return [(conn, error("bad_message", "expected a JSON object with a type field"))]
         kind = msg["type"]
@@ -170,7 +162,7 @@ class ChatServer:
         if kind == "LEAVE":
             return self.remove(conn, "left")
         if conn.state != "member":
-            # pending (or brand new) clients can only ask to join or leave
+            # not let in yet, so all they can do is join or leave
             return [(conn, error("not_member", "you are not a member yet"))]
         if kind == "VOTE":
             return self.on_vote(conn, msg)
@@ -201,7 +193,7 @@ class ChatServer:
         self.next_id += 1
         self.log(f"join request {req.id} from {name}: {reason!r}")
 
-        # RB: empty room and nobody ahead of them -> nobody can vote, let them in
+        # RB: empty room = nobody to vote, so first person gets in automatically
         if not self.members and self.vote is None and not self.queue:
             return self.admit(req, yes=0, no=0, required=0)
 
@@ -218,12 +210,12 @@ class ChatServer:
         return self.vote is not None and self.vote.request.conn.name.lower() == key
 
     def start_next_vote(self):
-        """RB: starts the vote for the next queued request, if nothing is open."""
+        # RB: opens the next vote if nothing is open right now
         out = []
         while self.vote is None and self.queue:
             req = self.queue.popleft()
             if not self.members:
-                # everyone left while this person was waiting
+                # everyone left while they were waiting, so just let them in
                 out += self.admit(req, yes=0, no=0, required=0)
                 continue
             self.vote = Vote(req, self.members.values())
@@ -232,7 +224,7 @@ class ChatServer:
             for voter in self.vote.voters:
                 out.append((voter, {"type": "VOTE_REQ", "request_id": req.id, "name": req.conn.name,
                                     "reason": req.reason, "timeout_s": self.vote_timeout}))
-            # the timer runs on its own thread, so it takes the lock itself
+            # timer runs on its own thread. on_timeout grabs the lock itself
             self.vote.timer = threading.Timer(self.vote_timeout, self.on_timeout, args=(req.id,))
             self.vote.timer.daemon = True
             self.vote.timer.start()
@@ -243,11 +235,11 @@ class ChatServer:
         if vote is None or msg.get("request_id") != vote.request.id:
             return [(conn, error("bad_message", "no open vote with that request_id"))]
         if conn not in vote.voters:
-            # RB: someone who joined after the vote opened doesn't get a say
+            # RB: only people who were members when the vote opened get to vote
             return [(conn, error("not_voter", "you are not a voter in this vote"))]
         if conn in vote.yes or conn in vote.no:
-            # only the first vote counts, ignore repeats
-            # TODO(RB): ask the group if people should be able to change their vote
+            # first vote counts, repeats get ignored
+            # TODO(RB): should people be able to change their vote? ask the group
             return []
         if msg.get("accept") is True:
             vote.yes.add(conn)
@@ -258,7 +250,7 @@ class ChatServer:
         return self.check_vote()
 
     def check_vote(self):
-        """RB: close the vote early as soon as the answer can't change."""
+        # RB: ends the vote early once the result can't change
         vote = self.vote
         n = len(vote.voters)
         needed = required_votes(n)
@@ -273,8 +265,8 @@ class ChatServer:
     def on_timeout(self, req_id):
         with self.lock:
             if self.vote is None or self.vote.request.id != req_id:
-                return  # already finished before the timer fired
-            # RB: anyone who didn't answer counts as a no
+                return  # vote already ended before the timer went off
+            # RB: no answer = no
             out = self.finish_vote(len(self.vote.yes) >= required_votes(len(self.vote.voters)), timed_out=True)
         self.flush(out)
 
@@ -284,7 +276,7 @@ class ChatServer:
         vote.timer.cancel()
         req = vote.request
         yes = len(vote.yes)
-        # on a timeout, voters who never answered count as no
+        # on timeout, whoever didn't answer counts as a no
         no = len(vote.voters) - yes if timed_out else len(vote.no)
         needed = required_votes(len(vote.voters))
         self.log(f"vote {req.id} for {req.conn.name}: {'accepted' if accepted else 'rejected'} ({yes} yes, {no} no)")
@@ -318,7 +310,7 @@ class ChatServer:
         return out
 
     def on_msg(self, conn, msg):
-        # RP: to=None means everyone except the sender (the client prints its own copy)
+        # RP: to=None -> everyone but the sender (client prints its own copy)
         text, to = msg.get("text"), msg.get("to")
         if not isinstance(text, str) or not text.strip():
             return [(conn, error("bad_message", "text must be a non-empty string"))]
@@ -330,7 +322,7 @@ class ChatServer:
         return [(self.members[to.lower()], out_msg)]
 
     def remove(self, conn, reason):
-        """CP: handles LEAVE and disconnects the same way."""
+        # CP: LEAVE and disconnects both end up here
         out = []
         old_state = conn.state
         conn.state = "closed"
@@ -340,13 +332,13 @@ class ChatServer:
             out += [(m, {"type": "MEMBER_LEFT", "name": conn.name, "reason": reason}) for m in self.members.values()]
             vote = self.vote
             if vote and conn in vote.voters:
-                # drop them from the vote and redo the math with who's left
+                # take them out of the vote and recount with whoever is left
                 vote.voters.discard(conn)
                 vote.yes.discard(conn)
                 vote.no.discard(conn)
                 out += self.check_vote()
         elif old_state == "pending":
-            # CP: a requester who leaves mid-vote cancels it, one still in line just drops out
+            # CP: requester leaving mid-vote cancels it. if they were still in line just remove them
             if self.vote and self.vote.request.conn is conn:
                 vote = self.vote
                 self.vote = None
@@ -359,7 +351,7 @@ class ChatServer:
             else:
                 self.queue = deque(r for r in self.queue if r.conn is not conn)
         if reason == "left" and old_state != "closed":
-            out.append((conn, None))  # we close their socket after any last messages
+            out.append((conn, None))  # close their socket after anything else gets sent
         return out
 
 

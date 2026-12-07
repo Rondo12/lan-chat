@@ -1,12 +1,7 @@
-"""Automated tests for the vote-to-join server.
-
-Run:  python -m unittest -v test_chat.py
-
-RP: each test starts a real server on a free port and talks to it over real
-sockets, so the framing and the threads get tested too. vote timeout is 1 s
-and cooldown is 2 s here so the whole file runs in a few seconds.
-next step: add a test for the PING idea once CP gets to it
-"""
+# tests for the server. run: python -m unittest -v test_chat.py
+# RP: each test starts a real server on a random port and uses real sockets.
+# timeout is 1 s and cooldown 2 s here so it all runs in a few seconds
+# next step: test for the PING thing once CP adds it
 
 import json
 import socket
@@ -18,7 +13,7 @@ from server import ChatServer, required_votes
 
 
 class TestClient:
-    """Tiny client that just sends and reads JSON lines."""
+    # bare bones client, just sends and reads json lines
 
     def __init__(self, port):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=3)
@@ -41,7 +36,7 @@ class TestClient:
         return json.loads(line)
 
     def expect(self, kind, timeout=3):
-        """Reads until a message of this type shows up, skipping others."""
+        # keeps reading until it sees this type, skips anything else
         end = time.time() + timeout
         while time.time() < end:
             msg = self.recv(timeout=max(0.05, end - time.time()))
@@ -50,7 +45,7 @@ class TestClient:
         raise AssertionError(f"never got {kind}")
 
     def nothing(self, wait=0.3):
-        """Checks that no message arrives for a bit."""
+        # makes sure nothing shows up for a bit
         try:
             msg = self.recv(timeout=wait)
         except socket.timeout:
@@ -58,7 +53,7 @@ class TestClient:
         raise AssertionError(f"did not expect {msg}")
 
     def closed(self, timeout=3):
-        """True if the server closed this connection."""
+        # True if the server hung up on us
         end = time.time() + timeout
         try:
             while time.time() < end:
@@ -96,7 +91,7 @@ class ChatTests(unittest.TestCase):
         return c
 
     def join_voted(self, name, voters):
-        """Has every voter say yes so `name` gets in."""
+        # every voter says yes so this person gets in
         c = self.connect()
         c.send({"type": "JOIN_REQ", "name": name, "reason": "test"})
         rid = c.expect("JOIN_PENDING")["request_id"]
@@ -109,7 +104,7 @@ class ChatTests(unittest.TestCase):
             v.expect("MEMBER_JOINED")
         return c
 
-    # --- the cases from the report ---
+    # cases from section 4 of the report
 
     def test_threshold_table(self):
         self.assertEqual([required_votes(n) for n in range(1, 7)], [1, 2, 2, 3, 4, 4])
@@ -148,7 +143,7 @@ class ChatTests(unittest.TestCase):
             v.expect("VOTE_REQ")
         a.send({"type": "VOTE", "request_id": rid, "accept": True})
         b.send({"type": "VOTE", "request_id": rid, "accept": True})
-        result = d.expect("JOIN_RESULT", timeout=0.8)  # well before the 1 s timeout
+        result = d.expect("JOIN_RESULT", timeout=0.8)  # before the 1 s timer, so it ended early
         self.assertTrue(result["accepted"])
         self.assertEqual(c.expect("VOTE_CLOSED")["outcome"], "accepted")
 
@@ -210,7 +205,7 @@ class ChatTests(unittest.TestCase):
         a.nothing()  # only one vote at a time
         a.send({"type": "VOTE", "request_id": r1["request_id"], "accept": True})
         self.assertTrue(c1.expect("JOIN_RESULT")["accepted"])
-        # now the second vote opens with both members as voters
+        # second vote opens and both members get to vote now
         self.assertEqual(a.expect("VOTE_REQ")["request_id"], r2["request_id"])
         self.assertEqual(c1.expect("VOTE_REQ")["request_id"], r2["request_id"])
 
@@ -265,7 +260,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(a.expect("ERROR")["code"], "bad_message")
 
     def test_split_and_joined_lines(self):
-        # one message split across two sends, then two messages in one send
+        # half a message in one send, then the rest plus a second message
         a = self.join_empty("ronnie")
         b = self.join_voted("isac", [a])
         a.send_raw(b'{"type":"MSG","te')

@@ -1,15 +1,7 @@
-"""Terminal client for the LAN chat.
-
-Run:  python client.py --name ronnie --reason "in the 156 group"
-      python client.py --host 192.168.1.20 --name isac
-
-Commands once you're in:
-  any text          send to everyone
-  /dm name text     private message
-  /yes id, /no id   vote on a join request
-  /who              list members
-  /quit             leave
-"""
+# chat client (terminal)
+# run: python client.py --name ronnie --reason "in the 156 group"
+# other laptop: add --host <server ip>
+# commands: just type to chat, /dm name msg, /yes id, /no id, /who, /quit
 
 import argparse
 import os
@@ -27,15 +19,14 @@ class ChatClient:
         # IC: CONNECTING -> PENDING -> MEMBER, or ends in REJECTED / LEFT
         self.state = "CONNECTING"
         self.members = set()
-        self.open_votes = {}  # request_id -> name, so /yes and /no can be checked locally
+        self.open_votes = {}  # request_id -> name, so we can catch votes on closed ids
         self.send_lock = threading.Lock()
 
     def send(self, msg):
         with self.send_lock:
             send_msg(self.sock, msg)
 
-    # ---------- receiving (runs on its own thread) ----------
-
+    # runs on its own thread
     def receive_loop(self):
         reader = LineReader(self.sock)
         try:
@@ -44,8 +35,7 @@ class ChatClient:
                     self.handle(msg)
         except LineTooLong:
             show("! server sent a line that was too long")
-        # IC: socket closed. input() in the main thread can't be interrupted,
-        # so we end the whole program from here
+        # IC: server closed us. input() can't be interrupted from here so just exit
         if self.state not in ("REJECTED", "LEFT"):
             show("! connection to the server was lost")
         os._exit(0)
@@ -95,8 +85,6 @@ class ChatClient:
                 self.state = "REJECTED"
             show(f"! {msg['code']}: {msg['detail']}")
 
-    # ---------- typing (main thread) ----------
-
     def input_loop(self):
         while True:
             try:
@@ -114,7 +102,7 @@ class ChatClient:
                 return
 
     def run_command(self, line):
-        """Returns False when the user quits."""
+        # returns False on /quit
         if line == "/quit":
             self.state = "LEFT"
             self.send({"type": "LEAVE"})
@@ -138,7 +126,7 @@ class ChatClient:
             if not rid.strip().isdigit():
                 show(f"! usage: {cmd} id")
             elif int(rid) not in self.open_votes:
-                # IC: happens if you vote after it already closed early
+                # IC: happens if you vote after it already ended early
                 show(f"! there's no open vote with id {rid.strip()}")
             else:
                 self.send({"type": "VOTE", "request_id": int(rid), "accept": cmd == "/yes"})
@@ -146,13 +134,13 @@ class ChatClient:
             show("! unknown command. try /dm, /yes, /no, /who or /quit")
         else:
             self.send({"type": "MSG", "text": line, "to": None})
-            # IC: the server doesn't echo our own messages back, so print them here
+            # IC: server doesn't send our own msgs back, so print it here
             show(f"[{now()}] you: {line}")
         return True
 
 
-# TODO(IC): if a message comes in while you are typing, it prints in the
-# middle of your line. fine for the demo, maybe look at curses later
+# TODO(IC): incoming msgs print in the middle of whatever you're typing.
+# fine for the demo, maybe try curses later
 def show(text):
     print(text, flush=True)
 
@@ -180,14 +168,14 @@ def main():
     except OSError as e:
         show(f"! could not connect to {args.host}:{args.port} ({e})")
         sys.exit(1)
-    sock.settimeout(None)  # the 5 s timeout was only for connecting
+    sock.settimeout(None)  # 5 s timeout was just for connecting
 
     client = ChatClient(sock)
     threading.Thread(target=client.receive_loop, daemon=True).start()
     client.send({"type": "JOIN_REQ", "name": name, "reason": reason})
     show(f"* connected to {args.host}:{args.port}, asking to join as {name}")
     client.input_loop()
-    # IC: give the LEAVE a moment to go out before the process ends
+    # IC: tiny wait so the LEAVE actually goes out before we exit
     time.sleep(0.2)
     sock.close()
 
